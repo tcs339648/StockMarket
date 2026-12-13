@@ -1,210 +1,233 @@
 import sqlite3
 import time
-from datetime import datetime, timedelta
+import numpy as np
 import pandas as pd
-import requests
-from bs4 import BeautifulSoup
 import yfinance as yf
 
 THESIS_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRO2RXtHi9zrVmRsegL7ldOnBXFUqxNNdiCg-9githWinLRvVaziXgbJJuZ6YHcJO1gGD3qcUXUiagD/pub?gid=0&single=true&output=csv"
-SHAREHOLDING_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRO2RXtHi9zrVmRsegL7ldOnBXFUqxNNdiCg-9githWinLRvVaziXgbJJuZ6YHcJO1gGD3qcUXUiagD/pub?gid=129223813&single=true&output=csv"
 NEWS_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRO2RXtHi9zrVmRsegL7ldOnBXFUqxNNdiCg-9githWinLRvVaziXgbJJuZ6YHcJO1gGD3qcUXUiagD/pub?gid=1563989578&single=true&output=csv"
 
-MIN_MCAP_CR = 5000  # ₹5,000 Crores threshold
+MIN_MCAP_CR = 5000
+INDIA_AAA_YIELD = 7.1
+DISCOUNT_RATE = 0.11
 
-POS_WORDS = {"surge", "jump", "gain", "profit", "growth", "win", "order", "upgrade", "buy", "high", "bull", "dividend", "expansion", "approval", "beat", "strong", "rise", "rally"}
-NEG_WORDS = {"drop", "fall", "loss", "slump", "downgrade", "sell", "low", "bear", "cut", "penalty", "fine", "probe", "fraud", "weak", "miss", "decline", "crash", "lawsuit"}
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-}
+def auto_classify_stock(sector: str, industry: str, pat_growth: float, price: float, high_52w: float) -> str:
+    text = f"{sector} {industry}".lower()
 
-def classify_headline(title):
-    words = set(title.lower().replace(",", "").replace(".", "").split())
-    if words & POS_WORDS and not (words & NEG_WORDS):
-        return "Good"
-    elif words & NEG_WORDS and not (words & POS_WORDS):
-        return "Bad"
-    return "Neutral"
+    futuristic_kw = [
+        "semiconductor", "solar", "renewable", "clean energy", "biotech", "genomic",
+        "aerospace", "defense", "electronic", "software", "it services", "cloud",
+        "electric", "ev ", "battery", "automation", "robotics", "medical device",
+        "specialty chemical", "telecommunication", "internet", "fintech", "data"
+    ]
+    cyclical_kw = [
+        "steel", "aluminum", "copper", "mining", "metal", "oil", "gas", "coal",
+        "cement", "construction", "infrastructure", "auto", "shipping", "marine",
+        "airline", "hotel", "resort", "real estate", "fertilizer", "paper", "sugar",
+        "textile", "commodit", "basic materials", "energy"
+    ]
 
-def fetch_screener_shareholding(symbol):
-    """Fetches last 3 quarters of FII and DII shareholding % directly from Screener.in."""
-    rows = []
-    for mode in ["consolidated", ""]:
-        url = f"https://screener.in{symbol}/{mode}/" if mode else f"https://screener.in{symbol}/"
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            if resp.status_code != 200:
-                continue
-            soup = BeautifulSoup(resp.text, "html.parser")
-            sh_section = soup.find("section", id="shareholding")
-            if not sh_section:
-                continue
-            table = sh_section.find("table", class_="data-table")
-            if not table:
-                continue
+    if any(k in text for k in futuristic_kw):
+        return "Futuristic"
+    if any(k in text for k in cyclical_kw):
+        return "Cyclical"
+    if pat_growth >= 25.0 or (high_52w > 0 and price >= 0.92 * high_52w):
+        return "Current Trending"
+    return "Core Compounder"
 
-            headers = [th.get_text(strip=True) for th in table.find("thead").find_all("th")]
-            quarters = headers[1:]
 
-            fii_vals, dii_vals = [], []
-            for tr in table.find("tbody").find_all("tr"):
-                cells = [td.get_text(strip=True).replace("%", "") for td in tr.find_all("td")]
-                if not cells:
-                    continue
-                row_label = cells[0].lower()
-                if "fii" in row_label:
-                    fii_vals = cells[1:]
-                elif "dii" in row_label:
-                    dii_vals = cells[1:]
+def calc_intrinsic_values(eps: float, fcf_per_share: float, growth_pct: float):
+    g_capped = max(5.0, min(growth_pct, 22.0))
+    g_dec = g_capped / 100.0
 
-            if quarters and (fii_vals or dii_vals):
-                for i, qtr in enumerate(quarters):
-                    fii = float(fii_vals[i]) if i < len(fii_vals) and fii_vals[i] else 0.0
-                    dii = float(dii_vals[i]) if i < len(dii_vals) and dii_vals[i] else 0.0
-                    rows.append({
-                        "Ticker": symbol,
-                        "Quarter": qtr,
-                        "FII_Pct": fii,
-                        "DII_Pct": dii
-                    })
-                return rows[-3:]
-        except Exception:
-            continue
-    return rows
+    graham_iv = (eps * (8.5 + 2 * g_capped) * 4.4) / INDIA_AAA_YIELD if eps > 0 else 0.0
+    lynch_iv = eps * g_capped if eps > 0 else 0.0
+
+    base_cf = fcf_per_share if fcf_per_share > 0 else (eps * 0.80 if eps > 0 else 0.0)
+    buffett_iv = 0.0
+    if base_cf > 0:
+        pv_10yr = sum((base_cf * ((1 + g_dec) ** t)) / ((1 + DISCOUNT_RATE) ** t) for t in range(1, 11))
+        cf_10 = base_cf * ((1 + g_dec) ** 10)
+        terminal_val = (cf_10 * 1.04) / (DISCOUNT_RATE - 0.04)
+        pv_terminal = terminal_val / ((1 + DISCOUNT_RATE) ** 10)
+        buffett_iv = pv_10yr + pv_terminal
+
+    return round(buffett_iv, 2), round(graham_iv, 2), round(lynch_iv, 2)
+
 
 def main():
     conn = sqlite3.connect("stocks.db")
 
-    # 1. Load Thesis & Manual News from Google Sheets
     thesis_df = pd.read_csv(THESIS_URL)
-    thesis_df.columns = thesis_df.columns.str.strip()
-    thesis_df.to_sql("thesis", conn, if_exists="replace", index=False)
-
     news_df = pd.read_csv(NEWS_URL)
-    news_df.columns = news_df.columns.str.strip()
+    thesis_df.columns = [str(c).replace("\ufeff", "").strip() for c in thesis_df.columns]
+    news_df.columns = [str(c).replace("\ufeff", "").strip() for c in news_df.columns]
+    thesis_df.to_sql("thesis", conn, if_exists="replace", index=False)
     news_df.to_sql("news_impact", conn, if_exists="replace", index=False)
 
-    # Load manual FII/DII data from Google Sheet 'Shareholding' tab
-    sheet_sh_rows = []
-    sheet_sh_tickers = set()
-    try:
-        sh_df = pd.read_csv(SHAREHOLDING_URL)
-        sh_df.columns = sh_df.columns.str.strip()
-        if "Ticker" in sh_df.columns and not sh_df.dropna(subset=["Ticker"]).empty:
-            sh_df["Ticker"] = sh_df["Ticker"].astype(str).str.strip().str.upper()
-            sheet_sh_rows = sh_df.to_dict("records")
-            sheet_sh_tickers = set(sh_df["Ticker"].unique())
-    except Exception:
-        pass
-
-    thesis_tickers = set(thesis_df["Ticker"].dropna().astype(str).str.strip().str.upper().tolist()) if "Ticker" in thesis_df.columns else set()
-
-    # 2. Load universe.csv
     universe_df = pd.read_csv("universe.csv")
     if "Series" in universe_df.columns:
         universe_df = universe_df[universe_df["Series"].isin(["EQ", "BE"])]
-    symbols = universe_df["Symbol"].dropna().unique().tolist()
+    symbols = universe_df["Symbol"].dropna().astype(str).str.strip().unique().tolist()
 
     qualified_stocks = []
-    price_rows = []
-    quarterly_rows = []
-    auto_news_rows = []
-    shareholding_rows = list(sheet_sh_rows)
-    cutoff_date = datetime.now() - timedelta(days=15)
+    all_prices = []
+    all_quarters = []
+
+    print(f"Scanning {len(symbols)} NSE symbols for ArthaPulse DB...")
 
     for sym in symbols:
-        clean_sym = str(sym).strip().upper()
-        ticker = yf.Ticker(f"{clean_sym}.NS")
+        yf_sym = f"{sym}.NS"
         try:
-            info = ticker.fast_info
-            mcap_cr = (getattr(info, "market_cap", 0) or 0) / 1e7
+            ticker = yf.Ticker(yf_sym)
+            info = ticker.info or {}
+            mcap = info.get("marketCap", 0) or 0
+            mcap_cr = mcap / 1e7
+
             if mcap_cr < MIN_MCAP_CR:
                 continue
 
-            full_info = ticker.info or {}
-            inst_pct = full_info.get("heldPercentInstitutions")
-            insider_pct = full_info.get("heldPercentInsiders")
+            price = info.get("currentPrice") or info.get("regularMarketPrice") or 0
+            pe = info.get("trailingPE") or 0
+            eps = info.get("trailingEps") or (price / pe if pe > 0 else 0)
+            roe = (info.get("returnOnEquity") or 0) * 100
+            de_ratio = info.get("debtToEquity") or 0
+            total_debt_cr = (info.get("totalDebt") or 0) / 1e7
+            total_cash_cr = (info.get("totalCash") or 0) / 1e7
+            net_debt_cr = total_debt_cr - total_cash_cr
+
+            opm = (info.get("operatingMargins") or 0) * 100
+            sector = info.get("sector") or "Other"
+            industry = info.get("industry") or "General"
+            high_52w = info.get("fiftyTwoWeekHigh") or price
+            low_52w = info.get("fiftyTwoWeekLow") or price
+
+            shares = info.get("sharesOutstanding") or (mcap / price if price > 0 else 1)
+            fcf = info.get("freeCashflow") or 0
+            fcf_per_share = fcf / shares if shares > 0 else 0
+
+            hist = ticker.history(period="1y")
+            if not hist.empty:
+                hist = hist.reset_index()[["Date", "Close", "Volume"]]
+                hist["Date"] = pd.to_datetime(hist["Date"]).dt.strftime("%Y-%m-%d")
+                hist["Ticker"] = sym
+                all_prices.append(hist)
+
+            qf = ticker.quarterly_financials
+            ttm_pat_growth = 0.0
+            latest_q_sales_cr = 0.0
+            latest_q_pat_cr = 0.0
+            latest_q_date = ""
+
+            if qf is not None and not qf.empty:
+                rev_row = next((r for r in ["Total Revenue", "Operating Revenue"] if r in qf.index), None)
+                pat_row = next((r for r in ["Net Income", "Net Income Common Stockholders"] if r in qf.index), None)
+
+                q_dates = sorted(qf.columns, reverse=True)
+                valid_q_records = []
+
+                for dt in q_dates:
+                    sales_val = float(qf.loc[rev_row, dt]) / 1e7 if (rev_row and pd.notna(qf.loc[rev_row, dt])) else np.nan
+                    pat_val = float(qf.loc[pat_row, dt]) / 1e7 if (pat_row and pd.notna(qf.loc[pat_row, dt])) else np.nan
+
+                    if pd.isna(sales_val) and pd.isna(pat_val):
+                        continue
+
+                    valid_q_records.append({
+                        "Ticker": sym,
+                        "Quarter": pd.to_datetime(dt).strftime("%Y-%m-%d"),
+                        "Sales_Cr": round(sales_val, 2) if pd.notna(sales_val) else None,
+                        "PAT_Cr": round(pat_val, 2) if pd.notna(pat_val) else None,
+                    })
+
+                if valid_q_records:
+                    all_quarters.extend(valid_q_records)
+                    latest_q_date = valid_q_records[0]["Quarter"]
+                    latest_q_sales_cr = valid_q_records[0]["Sales_Cr"] or 0.0
+                    latest_q_pat_cr = valid_q_records[0]["PAT_Cr"] or 0.0
+
+                    pats = [r["PAT_Cr"] for r in valid_q_records if r["PAT_Cr"] is not None]
+                    if len(pats) >= 6:
+                        ttm_curr = sum(pats[:4])
+                        ttm_prev = sum(pats[4:8]) if len(pats) >= 8 else (sum(pats[4:]) * (4 / len(pats[4:])))
+                        if ttm_prev > 0:
+                            ttm_pat_growth = ((ttm_curr - ttm_prev) / abs(ttm_prev)) * 100
+
+            est_growth = ttm_pat_growth if ttm_pat_growth > 0 else 15.0
+            buffett_iv, graham_iv, lynch_iv = calc_intrinsic_values(eps, fcf_per_share, est_growth)
+            auto_type = auto_classify_stock(sector, industry, ttm_pat_growth, price, high_52w)
 
             qualified_stocks.append({
-                "Ticker": clean_sym,
-                "Market_Cap_Cr": round(mcap_cr, 2),
-                "CMP": round(float(getattr(info, "last_price", 0) or 0), 2),
-                "Institutions_Pct": round(inst_pct * 100, 2) if inst_pct is not None else None,
-                "Promoter_Pct": round(insider_pct * 100, 2) if insider_pct is not None else None
+                "Ticker": sym,
+                "Company": info.get("shortName", sym),
+                "Sector": sector,
+                "Industry": industry,
+                "Auto_Stock_Type": auto_type,
+                "Price": round(price, 2),
+                "MarketCap_Cr": round(mcap_cr, 2),
+                "Trailing_PE": round(pe, 2),
+                "EPS": round(eps, 2),
+                "ROE_Pct": round(roe, 2),
+                "Total_Debt_Cr": round(total_debt_cr, 2),
+                "Net_Debt_Cr": round(net_debt_cr, 2),
+                "Debt_To_Equity": round(de_ratio, 2),
+                "OPM_Pct": round(opm, 2),
+                "TTM_PAT_Growth_Pct": round(ttm_pat_growth, 2),
+                "Latest_Q_Date": latest_q_date,
+                "Latest_Q_Sales_Cr": latest_q_sales_cr,
+                "Latest_Q_PAT_Cr": latest_q_pat_cr,
+                "High_52W": round(high_52w, 2),
+                "Low_52W": round(low_52w, 2),
+                "Buffett_IV": buffett_iv,
+                "Graham_IV": graham_iv,
+                "Lynch_IV": lynch_iv,
             })
+            print(f"Saved {sym} [{auto_type}] | MCap: ₹{mcap_cr:,.0f} Cr | Debt: ₹{total_debt_cr:,.0f} Cr")
+            time.sleep(0.15)
+        except Exception as e:
+            print(f"Skipped {sym}: {e}")
 
-            # Auto-fetch FII & DII from Screener.in if tracked in Thesis and not already in Google Sheet
-            if clean_sym in thesis_tickers and clean_sym not in sheet_sh_tickers:
-                sh_data = fetch_screener_shareholding(clean_sym)
-                if sh_data:
-                    shareholding_rows.extend(sh_data)
-                time.sleep(1.5)
+    stocks_df = pd.DataFrame(qualified_stocks)
 
-            # 1-Year Daily Prices
-            hist = ticker.history(period="1y").reset_index()
-            for _, row in hist.iterrows():
-                price_rows.append({
-                    "Ticker": clean_sym,
-                    "Date": str(row["Date"])[:10],
-                    "Close": round(float(row["Close"]), 2)
-                })
+    if not stocks_df.empty:
+        valid_pe = stocks_df[stocks_df["Trailing_PE"] > 0]
+        sector_pe_map = valid_pe.groupby("Sector")["Trailing_PE"].median().round(2).to_dict()
+        stocks_df["Sectoral_PE"] = stocks_df["Sector"].map(sector_pe_map).fillna(25.0)
 
-            # Quarterly Financials
-            q_fin = ticker.quarterly_financials
-            if q_fin is not None and not q_fin.empty:
-                for col_date in q_fin.columns:
-                    sales = q_fin.loc["Total Revenue", col_date] if "Total Revenue" in q_fin.index else None
-                    ebitda = q_fin.loc["EBITDA", col_date] if "EBITDA" in q_fin.index else None
-                    pat = q_fin.loc["Net Income", col_date] if "Net Income" in q_fin.index else None
-                    quarterly_rows.append({
-                        "Ticker": clean_sym,
-                        "Quarter": str(col_date)[:10],
-                        "Sales_Cr": round(float(sales) / 1e7, 2) if pd.notna(sales) else None,
-                        "EBITDA_Cr": round(float(ebitda) / 1e7, 2) if pd.notna(ebitda) else None,
-                        "PAT_Cr": round(float(pat) / 1e7, 2) if pd.notna(pat) else None
-                    })
+        # ArthaPulse Fair Value = EPS * Dynamic Sectoral Median P/E
+        stocks_df["ArthaPulse_FV"] = np.where(
+            (stocks_df["EPS"] > 0) & (stocks_df["Sectoral_PE"] > 0),
+            np.round(stocks_df["EPS"] * stocks_df["Sectoral_PE"], 2),
+            0.0,
+        )
 
-            # Last 15 Days News
-            raw_news = ticker.news or []
-            for item in raw_news:
-                content = item.get("content", item)
-                title = content.get("title", "")
-                pub_str = content.get("pubDate", "")
-                publisher = content.get("provider", {}).get("displayName", "Market News") if isinstance(content.get("provider"), dict) else item.get("publisher", "Market News")
-                link = content.get("canonicalUrl", {}).get("url", "") if isinstance(content.get("canonicalUrl"), dict) else item.get("link", "")
+        stocks_df["Upside_ArthaPulse_Pct"] = np.where(
+            (stocks_df["Price"] > 0) & (stocks_df["ArthaPulse_FV"] > 0),
+            np.round(((stocks_df["ArthaPulse_FV"] - stocks_df["Price"]) / stocks_df["Price"]) * 100, 2),
+            np.nan,
+        )
 
-                pub_dt = None
-                if pub_str:
-                    try:
-                        pub_dt = datetime.fromisoformat(pub_str.replace("Z", "+00:00")).replace(tzinfo=None)
-                    except Exception:
-                        pass
-                elif "providerPublishTime" in item:
-                    pub_dt = datetime.fromtimestamp(item["providerPublishTime"])
+        def calc_3yr_cagr(row):
+            if row["Trailing_PE"] <= 0 or row["Sectoral_PE"] <= 0:
+                return 0.0
+            g = max(0.05, min(row["TTM_PAT_Growth_Pct"] / 100.0, 0.25))
+            pe_adj = (row["Sectoral_PE"] / row["Trailing_PE"]) ** (1 / 3)
+            cagr = ((1 + g) * pe_adj) - 1
+            return round(cagr * 100, 2)
 
-                if pub_dt and pub_dt >= cutoff_date and title:
-                    auto_news_rows.append({
-                        "Ticker": clean_sym,
-                        "Date": pub_dt.strftime("%Y-%m-%d"),
-                        "Sentiment": classify_headline(title),
-                        "Headline": title,
-                        "Source": publisher,
-                        "Link": link
-                    })
-        except Exception:
-            continue
+        stocks_df["Expected_3Y_CAGR_Pct"] = stocks_df.apply(calc_3yr_cagr, axis=1)
 
-    pd.DataFrame(qualified_stocks).to_sql("qualified_stocks", conn, if_exists="replace", index=False)
-    pd.DataFrame(price_rows).to_sql("daily_prices", conn, if_exists="replace", index=False)
-    pd.DataFrame(quarterly_rows).to_sql("quarterly_results", conn, if_exists="replace", index=False)
-    pd.DataFrame(auto_news_rows).to_sql("market_news_15d", conn, if_exists="replace", index=False)
-    if shareholding_rows:
-        pd.DataFrame(shareholding_rows).to_sql("shareholding", conn, if_exists="replace", index=False)
+    stocks_df.to_sql("qualified_stocks", conn, if_exists="replace", index=False)
+    if all_prices:
+        pd.concat(all_prices, ignore_index=True).to_sql("daily_prices", conn, if_exists="replace", index=False)
+    if all_quarters:
+        pd.DataFrame(all_quarters).to_sql("quarterly_results", conn, if_exists="replace",index=False)
 
     conn.commit()
     conn.close()
-    print(f"Done! Saved {len(qualified_stocks)} stocks > ₹{MIN_MCAP_CR} Cr.")
+    print(f"Done! Saved {len(stocks_df)} stocks > ₹{MIN_MCAP_CR} Cr into stocks.db.")
+
 
 if __name__ == "__main__":
     main()

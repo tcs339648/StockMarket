@@ -1,197 +1,443 @@
 import sqlite3
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Stock of Your Choice", layout="wide")
-
-# 1. CSS to make top metric text smaller and prevent '...' truncation
-st.markdown("""
-    <style>
-    [data-testid="stMetricValue"] {
-        font-size: 18px !important;
-        white-space: normal !important;
-        overflow-wrap: break-word !important;
-        line-height: 1.3 !important;
-    }
-    [data-testid="stMetricLabel"] {
-        font-size: 13px !important;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-
-st.title("Indian Stock Fundamentals, Thesis & Policy Tracker")
-
-conn = sqlite3.connect("stocks.db")
-stocks_df = pd.read_sql("SELECT * FROM qualified_stocks ORDER BY Ticker", conn)
-thesis_df = pd.read_sql("SELECT * FROM thesis", conn)
-news_df = pd.read_sql("SELECT * FROM news_impact", conn)
-prices_df = pd.read_sql("SELECT * FROM daily_prices", conn)
-q_df = pd.read_sql("SELECT * FROM quarterly_results", conn)
-
-# Safely load optional tables (15-day news & FII/DII shareholding)
-existing_tables = pd.read_sql("SELECT name FROM sqlite_master WHERE type='table'", conn)["name"].tolist()
-auto_news_df = pd.read_sql("SELECT * FROM market_news_15d", conn) if "market_news_15d" in existing_tables else pd.DataFrame()
-sh_df = pd.read_sql("SELECT * FROM shareholding", conn) if "shareholding" in existing_tables else pd.DataFrame()
-conn.close()
-
-if stocks_df.empty:
-    st.warning("No stock data found yet. Run update_data.py first.")
-    st.stop()
-
-# Sidebar Filter
-view_mode = st.sidebar.radio(
-    "Stock Universe",
-    ["My Tracked Picks (With Thesis)", "All Stocks (> ₹5,000 Cr)"]
+st.set_page_config(
+    page_title="ArthaPulse — Single-Stock Research Cockpit",
+    layout="wide",
 )
 
-if view_mode == "My Tracked Picks (With Thesis)" and not thesis_df.empty:
-    available_tickers = sorted(thesis_df["Ticker"].dropna().unique().tolist())
-else:
-    available_tickers = stocks_df["Ticker"].tolist()
+DB_PATH = "stocks.db"
 
-selected = st.sidebar.selectbox("Select Stock", available_tickers)
 
-# Pull stock details
-stock_meta = stocks_df[stocks_df["Ticker"] == selected]
-cmp = float(stock_meta["CMP"].iloc[0]) if not stock_meta.empty else None
-mcap = float(stock_meta["Market_Cap_Cr"].iloc[0]) if not stock_meta.empty else None
-inst_pct = stock_meta["Institutions_Pct"].iloc[0] if ("Institutions_Pct" in stock_meta.columns and not stock_meta.empty) else None
-promoter_pct = stock_meta["Promoter_Pct"].iloc[0] if ("Promoter_Pct" in stock_meta.columns and not stock_meta.empty) else None
+def clean_columns(df: pd.DataFrame) -> pd.DataFrame:
+    if df is not None and not df.empty:
+        df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+    return df
 
-stock_q = q_df[q_df["Ticker"] == selected].sort_values("Quarter", ascending=False)
-stock_thesis = thesis_df[thesis_df["Ticker"] == selected]
-stock_prices = prices_df[prices_df["Ticker"] == selected].sort_values("Date")
-stock_news = news_df[news_df["Ticker"] == selected].sort_values("Date", ascending=False)
-stock_auto_news = auto_news_df[auto_news_df["Ticker"] == selected].sort_values("Date", ascending=False) if not auto_news_df.empty else pd.DataFrame()
 
-# Calculate TTM & Growth status
-ttm_pat = stock_q["PAT_Cr"].head(4).sum() if len(stock_q) >= 4 else None
-ttm_sales = stock_q["Sales_Cr"].head(4).sum() if (len(stock_q) >= 4 and stock_q["Sales_Cr"].notna().any()) else None
-pe_now = round(mcap / ttm_pat, 2) if (mcap and ttm_pat and ttm_pat > 0) else None
+def infer_stock_type(row: pd.Series) -> str:
+    manual = str(row.get("Stock_Type") or "").strip()
+    if manual and manual.lower() not in ["nan", "none", "unclassified", ""]:
+        return manual
 
-growth_status = "Insufficient Qtrs"
-pat_growth_pct = None
-if len(stock_q) >= 5:
-    prev_ttm_pat = stock_q["PAT_Cr"].iloc[1:5].sum()
-    if prev_ttm_pat and prev_ttm_pat > 0:
-        pat_growth_pct = round(((ttm_pat - prev_ttm_pat) / prev_ttm_pat) * 100, 1)
-    if ttm_sales is not None:
-        prev_ttm_sales = stock_q["Sales_Cr"].iloc[1:5].sum()
-        growth_status = "Growth" if (ttm_pat > prev_ttm_pat and ttm_sales > prev_ttm_sales) else "No Growth"
+    auto_col = str(row.get("Auto_Stock_Type") or "").strip()
+    if auto_col and auto_col.lower() not in ["nan", "none", "unclassified", ""]:
+        return auto_col
+
+    text = f"{row.get('Sector', '')} {row.get('Industry', '')}".lower()
+    futuristic_kw = [
+        "semiconductor", "solar", "renewable", "clean energy", "biotech", "genomic",
+        "aerospace", "defense", "electronic", "software", "it services", "cloud",
+        "electric", "ev ", "battery", "automation", "robotics", "medical device",
+        "specialty chemical", "telecommunication", "internet", "fintech", "data"
+    ]
+    cyclical_kw = [
+        "steel", "aluminum", "copper", "mining", "metal", "oil", "gas", "coal",
+        "cement", "construction", "infrastructure", "auto", "shipping", "marine",
+        "airline", "hotel", "resort", "real estate", "fertilizer", "paper", "sugar",
+        "textile", "commodit", "basic materials", "energy"
+    ]
+    if any(k in text for k in futuristic_kw):
+        return "Futuristic"
+    if any(k in text for k in cyclical_kw):
+        return "Cyclical"
+    if (row.get("TTM_PAT_Growth_Pct") or 0) >= 25.0:
+        return "Current Trending"
+    return "Core Compounder"
+
+
+@st.cache_data(ttl=300)
+def load_data(db_path: str):
+    conn = sqlite3.connect(db_path)
+    try:
+        stocks_df = pd.read_sql("SELECT * FROM qualified_stocks ORDER BY MarketCap_Cr DESC", conn)
+    except Exception:
+        stocks_df = pd.DataFrame()
+
+    try:
+        thesis_df = pd.read_sql("SELECT * FROM thesis", conn)
+    except Exception:
+        thesis_df = pd.DataFrame()
+
+    try:
+        news_df = pd.read_sql("SELECT * FROM news_impact", conn)
+    except Exception:
+        news_df = pd.DataFrame()
+
+    try:
+        prices_df = pd.read_sql("SELECT * FROM daily_prices", conn)
+    except Exception:
+        prices_df = pd.DataFrame()
+
+    try:
+        q_df = pd.read_sql("SELECT * FROM quarterly_results", conn)
+    except Exception:
+        q_df = pd.DataFrame()
+
+    conn.close()
+
+    stocks_df = clean_columns(stocks_df)
+    thesis_df = clean_columns(thesis_df)
+    news_df = clean_columns(news_df)
+    prices_df = clean_columns(prices_df)
+    q_df = clean_columns(q_df)
+
+    defaults = {
+        "Sector": "Other",
+        "Industry": "General",
+        "Auto_Stock_Type": "",
+        "Price": 0.0,
+        "MarketCap_Cr": 0.0,
+        "Trailing_PE": 0.0,
+        "Sectoral_PE": 25.0,
+        "EPS": 0.0,
+        "ROE_Pct": 0.0,
+        "Total_Debt_Cr": np.nan,
+        "Net_Debt_Cr": np.nan,
+        "Debt_To_Equity": 0.0,
+        "OPM_Pct": 0.0,
+        "TTM_PAT_Growth_Pct": 0.0,
+        "Latest_Q_Date": "",
+        "Latest_Q_Sales_Cr": 0.0,
+        "Latest_Q_PAT_Cr": 0.0,
+        "High_52W": 0.0,
+        "Low_52W": 0.0,
+        "ArthaPulse_FV": 0.0,
+        "Buffett_IV": 0.0,
+        "Graham_IV": 0.0,
+        "Lynch_IV": 0.0,
+        "Expected_3Y_CAGR_Pct": 0.0,
+    }
+    for col, val in defaults.items():
+        if col not in stocks_df.columns:
+            stocks_df[col] = val
+
+    if not stocks_df.empty and "Ticker" in stocks_df.columns:
+        stocks_df["Ticker"] = stocks_df["Ticker"].astype(str).str.strip().str.upper()
+
+    if not thesis_df.empty and "Ticker" in thesis_df.columns:
+        thesis_df["Ticker"] = thesis_df["Ticker"].astype(str).str.strip().str.upper()
+
+    if not news_df.empty and "Ticker" in news_df.columns:
+        news_df["Ticker"] = news_df["Ticker"].astype(str).str.strip().str.upper()
+
+    if not stocks_df.empty:
+        if not thesis_df.empty and "Ticker" in thesis_df.columns:
+            t_sub = thesis_df.drop_duplicates(subset=["Ticker"], keep="last").copy()
+            for num_col in ["Entry_Price", "Justified_PE", "Promoter_Pledge_Pct"]:
+                if num_col in t_sub.columns:
+                    t_sub[num_col] = pd.to_numeric(t_sub[num_col], errors="coerce")
+            merged = pd.merge(stocks_df, t_sub, on="Ticker", how="left")
+        else:
+            merged = stocks_df.copy()
+
+        for t_col in [
+            "Entry_Price",
+            "Justified_PE",
+            "Promoter_Pledge_Pct",
+            "Reason_To_Buy",
+            "Key_Risk",
+            "Stock_Type",
+            "Disruption_And_Projects",
+            "Interest_Rate_Risk",
+            "Fuel_Input_Risk",
+            "Govt_Policy_Risk",
+        ]:
+            if t_col not in merged.columns:
+                merged[t_col] = np.nan if t_col in ["Entry_Price", "Justified_PE", "Promoter_Pledge_Pct"] else ""
+
+        merged["Final_Stock_Type"] = merged.apply(infer_stock_type, axis=1)
+
+        target_pe = np.where(
+            pd.notna(merged["Justified_PE"]) & (merged["Justified_PE"] > 0),
+            merged["Justified_PE"],
+            np.where(merged["Sectoral_PE"] > 0, merged["Sectoral_PE"], 25.0),
+        )
+        merged["Target_PE"] = np.round(target_pe, 2)
+
+        # ArthaPulse Fair Value (uses Justified_PE override if provided, else Sectoral Median P/E)
+        merged["ArthaPulse_FV"] = np.where(
+            (merged["EPS"] > 0) & (merged["Target_PE"] > 0),
+            np.round(merged["EPS"] * merged["Target_PE"], 2),
+            0.0,
+        )
+
+        for iv_col, out_col in [
+            ("ArthaPulse_FV", "Upside_ArthaPulse_Pct"),
+            ("Buffett_IV", "Upside_Buffett_Pct"),
+            ("Graham_IV", "Upside_Graham_Pct"),
+            ("Lynch_IV", "Upside_Lynch_Pct"),
+        ]:
+            merged[out_col] = np.where(
+                (merged["Price"] > 0) & (merged[iv_col] > 0),
+                np.round(((merged[iv_col] - merged["Price"]) / merged["Price"]) * 100, 2),
+                np.nan,
+            )
+
+        def compute_3yr_cagr(r):
+            pe_now = r["Trailing_PE"]
+            pe_tgt = r["Target_PE"]
+            if pe_now <= 0 or pe_tgt <= 0:
+                return r.get("Expected_3Y_CAGR_Pct", 0.0)
+            g = max(0.05, min((r.get("TTM_PAT_Growth_Pct", 0.0) or 0.0) / 100.0, 0.25))
+            pe_adj = (pe_tgt / pe_now) ** (1 / 3)
+            return round((((1 + g) * pe_adj) - 1) * 100, 2)
+
+        merged["Expected_3Y_CAGR_Pct"] = merged.apply(compute_3yr_cagr, axis=1)
     else:
-        growth_status = "Growth" if (ttm_pat > prev_ttm_pat) else "No Growth"
+        merged = pd.DataFrame()
 
-# Fair Value calculation
-justified_pe = 25.0
-if not stock_thesis.empty and pd.notna(stock_thesis["Justified_PE"].iloc[0]):
-    justified_pe = float(stock_thesis["Justified_PE"].iloc[0])
+    return merged, thesis_df, news_df, prices_df, q_df
 
-fair_price = round(cmp * (justified_pe / pe_now), 2) if (cmp and pe_now and pe_now > 0) else None
-gap_pct = round(((fair_price - cmp) / cmp) * 100, 2) if (fair_price and cmp) else None
 
-# Top Metric Strip (No dots / truncation)
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Status", growth_status)
-c2.metric("CMP", f"₹{cmp:,.2f}" if cmp else "N/A")
-c3.metric("Fair Price", f"₹{fair_price:,.2f}" if fair_price else "N/A", f"{gap_pct}%" if gap_pct is not None else None)
-c4.metric("PE Now / Target PE", f"{pe_now}x / {justified_pe}x" if pe_now else "N/A")
-c5.metric("Market Cap", f"₹{mcap:,.0f} Cr" if mcap else "N/A")
+st.title("⚡ ArthaPulse — Indian Stock Research Cockpit")
+st.caption("Select a single stock to view Fundamentals, Debt & Promoter Pledging, Intrinsic Valuations, Charts & Thesis Notes")
 
-st.divider()
+df_all, thesis_df, news_df, prices_df, q_df = load_data(DB_PATH)
 
-# 2. Automated Buy Analysis + Personal Thesis
-st.subheader("Why Buy This Stock? (Automated Analysis & Personal Thesis)")
+if df_all.empty:
+    st.warning("`qualified_stocks` in `stocks.db` is empty or missing. Run `python update_data.py` first.")
+    st.stop()
 
-analysis_points = []
-if gap_pct is not None:
-    if gap_pct > 10:
-        analysis_points.append(f"**Attractive Valuation:** Trading at **{pe_now}x** PE vs. target **{justified_pe}x** PE, offering a **{gap_pct}%** upside to Fair Price (₹{fair_price:,.2f}).")
-    elif gap_pct >= -5:
-        analysis_points.append(f"**Fairly Valued:** Trading near its justified valuation (**{pe_now}x** vs. **{justified_pe}x** target PE).")
+# ---------------- SIDEBAR FILTERS ----------------
+st.sidebar.header("Stock Selector & Filters")
+
+view_mode = st.sidebar.radio(
+    "Stock Pool",
+    ["All Qualified (> ₹5,000 Cr)", "My Tracked Picks (With Thesis)"],
+    index=0,
+)
+
+if view_mode == "My Tracked Picks (With Thesis)":
+    if not thesis_df.empty and "Ticker" in thesis_df.columns:
+        tracked_tickers = set(thesis_df["Ticker"].dropna().unique().tolist())
+        pool_df = df_all[df_all["Ticker"].isin(tracked_tickers)].copy()
     else:
-        analysis_points.append(f"**Expensive Valuation:** Trading at a premium (**{pe_now}x** vs. **{justified_pe}x** target PE); wait for earnings catch-up or a dip.")
-
-if pat_growth_pct is not None:
-    trend_word = "expanding" if pat_growth_pct > 0 else "contracting"
-    analysis_points.append(f"**Earnings Momentum:** TTM Net Profit (PAT) is {trend_word} by **{pat_growth_pct:+.1f}%** compared to the prior 4-quarter period.")
-
-if not stock_prices.empty and cmp:
-    high_52w = stock_prices["Close"].max()
-    low_52w = stock_prices["Close"].min()
-    off_high = round(((cmp - high_52w) / high_52w) * 100, 1)
-    analysis_points.append(f"**Price Action:** Currently **{abs(off_high)}%** {'below' if off_high < 0 else 'at'} its 1-year high of ₹{high_52w:,.2f} (1Y Low: ₹{low_52w:,.2f}).")
-
-if analysis_points:
-    st.markdown("\n".join([f"- {pt}" for pt in analysis_points]))
-
-if not stock_thesis.empty:
-    row = stock_thesis.iloc[0]
-    st.success(f"**My Personal Thesis:** {row.get('Reason_To_Buy', '')}")
-    st.caption(f"Added On: {row.get('Date_Added', 'N/A')} | Entry Price: ₹{row.get('Entry_Price', 'N/A')} | Key Risk: {row.get('Key_Risk', 'N/A')}")
+        pool_df = df_all.iloc[0:0].copy()
 else:
-    st.info("No personal buying thesis logged yet. Add it in your Google Sheet 'Thesis' tab.")
+    pool_df = df_all.copy()
 
-st.divider()
+sectors = sorted(pool_df["Sector"].dropna().unique().tolist()) if not pool_df.empty else []
+selected_sectors = st.sidebar.multiselect("Filter by Sector", options=sectors, default=[])
 
-# 3. FIIs & DIIs / Institutional Investment Section
-st.subheader("FIIs & DIIs / Institutional Shareholding")
-sh_stock = sh_df[sh_df["Ticker"] == selected].sort_values("Quarter") if not sh_df.empty else pd.DataFrame()
+stock_types = sorted(pool_df["Final_Stock_Type"].dropna().unique().tolist()) if not pool_df.empty else []
+selected_types = st.sidebar.multiselect("Filter by Stock Type", options=stock_types, default=[])
 
-if len(sh_stock) >= 2:
-    # Detailed 6-Month FII & DII comparison from Google Sheet 'Shareholding' tab
-    recent_sh = sh_stock.tail(3)
-    latest = recent_sh.iloc[-1]
-    six_mo = recent_sh.iloc[0]
-    fii_chg = round(latest["FII_Pct"] - six_mo["FII_Pct"], 2)
-    dii_chg = round(latest["DII_Pct"] - six_mo["DII_Pct"], 2)
+enable_25_filter = st.sidebar.checkbox("Only show stocks with > 25% Fair Value Upside", value=False)
+upside_basis_map = {
+    "ArthaPulse Fair Value (Sector-Median)": ("ArthaPulse_FV", "Upside_ArthaPulse_Pct"),
+    "Warren Buffett Intrinsic Value": ("Buffett_IV", "Upside_Buffett_Pct"),
+    "Benjamin Graham Intrinsic Value": ("Graham_IV", "Upside_Graham_Pct"),
+    "Peter Lynch Intrinsic Value": ("Lynch_IV", "Upside_Lynch_Pct"),
+}
+selected_basis_label = st.sidebar.selectbox("Fair Value Anchor", options=list(upside_basis_map.keys()), index=0)
+fv_col, upside_col = upside_basis_map[selected_basis_label]
 
-    ic1, ic2, ic3 = st.columns(3)
-    ic1.metric("FII Holding (6M Change)", f"{latest['FII_Pct']:.2f}%", f"{fii_chg:+.2f}%")
-    ic2.metric("DII Holding (6M Change)", f"{latest['DII_Pct']:.2f}%", f"{dii_chg:+.2f}%")
-    ic3.metric("Total Institutional", f"{(latest['FII_Pct'] + latest['DII_Pct']):.2f}%", f"{(fii_chg + dii_chg):+.2f}%")
-    st.dataframe(recent_sh[["Quarter", "FII_Pct", "DII_Pct"]], hide_index=True, use_container_width=True)
-else:
-    # Fallback to yfinance Institutional & Promoter snapshot
-    ic1, ic2 = st.columns(2)
-    ic1.metric("Institutional Holding (FII + DII Combined)", f"{inst_pct:.2f}%" if pd.notna(inst_pct) else "N/A")
-    ic2.metric("Promoter / Insider Holding", f"{promoter_pct:.2f}%" if pd.notna(promoter_pct) else "N/A")
-    st.caption("Tip: Free Yahoo Finance data shows combined current institutional holding. To track exact 6-month FII vs. DII changes, add a 'Shareholding' tab (Ticker, Quarter, FII_Pct, DII_Pct) to your Google Sheet.")
+filtered_df = pool_df.copy()
+if selected_sectors:
+    filtered_df = filtered_df[filtered_df["Sector"].isin(selected_sectors)]
+if selected_types:
+    filtered_df = filtered_df[filtered_df["Final_Stock_Type"].isin(selected_types)]
+if enable_25_filter:
+    filtered_df = filtered_df[filtered_df[upside_col].fillna(-999) > 25.0]
 
-st.divider()
+tab_single, tab_screener = st.tabs(["🎯 Single-Stock Deep-Dive (Primary View)", f"📋 Full Screener Table ({len(filtered_df)})"])
 
-# 4. Two-Column Middle Section: Quarterly Results (Auto-removing empty Sales/EBITDA) + Price Trend
-left_col, right_col = st.columns(2)
-with left_col:
-    st.subheader("Quarterly Fundamentals (₹ Cr)")
-    if not stock_q.empty:
-        display_q = stock_q[["Quarter", "Sales_Cr", "EBITDA_Cr", "PAT_Cr"]].copy()
-        # Remove Sales_Cr and EBITDA_Cr if all rows are None/NaN
-        display_q = display_q.dropna(axis=1, how="all")
-        st.dataframe(display_q, hide_index=True, use_container_width=True)
+# ==============================================================================
+# TAB 1: SINGLE-STOCK DEEP-DIVE (DEFAULT PRIMARY VIEW)
+# ==============================================================================
+with tab_single:
+    if filtered_df.empty:
+        st.info("No stocks match your active sidebar filters. Clear a filter on the left to select a stock.")
     else:
-        st.write("No quarterly data available.")
+        options_df = filtered_df.sort_values("Ticker").copy()
+        label_to_ticker = {
+            f"{r['Ticker']} — {r['Company']} ({r['Sector']} | {r['Final_Stock_Type']})": r["Ticker"]
+            for _, r in options_df.iterrows()
+        }
+        selected_label = st.selectbox(
+            "Choose a Single Stock (type ticker or company name to search):",
+            options=list(label_to_ticker.keys()),
+            index=0,
+        )
+        selected_ticker = label_to_ticker[selected_label]
+        row = filtered_df[filtered_df["Ticker"] == selected_ticker].iloc[0]
 
-with right_col:
-    st.subheader("Close Price Trend (1 Year)")
-    if not stock_prices.empty:
-        st.line_chart(stock_prices.set_index("Date")["Close"])
+        st.markdown(f"## {row['Company']} (`{selected_ticker}`)")
+        st.markdown(
+            f"**Sector:** `{row['Sector']}` &nbsp;|&nbsp; "
+            f"**Industry:** `{row['Industry']}` &nbsp;|&nbsp; "
+            f"**Classification:** `{row['Final_Stock_Type']}`"
+        )
 
-st.divider()
+        # Row 1: Core Valuation & Growth Metrics
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Current Price", f"₹{row['Price']:,.2f}")
+        m2.metric("Market Cap", f"₹{row['MarketCap_Cr']:,.0f} Cr")
+        m3.metric("P/E vs Sector P/E", f"{row['Trailing_PE']:.2f}x", f"Sector: {row['Sectoral_PE']:.2f}x")
+        m4.metric("Expected 3-Yr CAGR", f"{row['Expected_3Y_CAGR_Pct']:.1f}%", f"Target P/E: {row['Target_PE']:.2f}x")
+        m5.metric("ROE / OPM", f"{row['ROE_Pct']:.1f}%", f"OPM: {row['OPM_Pct']:.1f}%")
+        m6.metric("TTM PAT Growth", f"{row['TTM_PAT_Growth_Pct']:+.1f}%")
 
-# 5. Market News (Last 15 Days) & Manual Policy Tracker
-st.subheader("Market News (Last 15 Days — Good vs. Bad)")
-if not stock_auto_news.empty:
-    st.dataframe(
-        stock_auto_news[["Date", "Sentiment", "Headline", "Source", "Link"]],
-        column_config={"Link": st.column_config.LinkColumn("Article")},
-        hide_index=True,
-        use_container_width=True
+        # Row 2: Balance Sheet Debt & Promoter Pledging
+        st.markdown("### Balance Sheet Debt & Promoter Pledging")
+        d1, d2, d3, d4 = st.columns(4)
+
+        tot_debt = row.get("Total_Debt_Cr")
+        net_debt = row.get("Net_Debt_Cr")
+        de_val = row.get("Debt_To_Equity") or 0.0
+        pledge_val = row.get("Promoter_Pledge_Pct")
+
+        if pd.notna(tot_debt):
+            debt_status = "Debt-Free / Negligible" if tot_debt < 1 else f"₹{tot_debt:,.2f} Cr"
+            d1.metric("Total Debt", debt_status)
+        else:
+            d1.metric("Total Debt", "Run update_data.py", f"D/E: {de_val:.2f}")
+
+        if pd.notna(net_debt):
+            net_label = "Net Cash Surplus" if net_debt < 0 else "Net Debt"
+            d2.metric(net_label, f"₹{abs(net_debt):,.2f} Cr")
+        else:
+            d2.metric("Net Debt", "N/A")
+
+        d3.metric("Debt-to-Equity (D/E)", f"{de_val:.2f}")
+
+        if pd.notna(pledge_val):
+            pledge_flag = "High Pledge Risk" if pledge_val > 10 else ("Low Pledge" if pledge_val > 0 else "Zero Pledge")
+            d4.metric("Promoter Pledging %", f"{pledge_val:.2f}%", pledge_flag)
+        else:
+            d4.metric("Promoter Pledging %", "Not Entered", "Add in Thesis Col L")
+
+        # Row 3: 4 Intrinsic Value Models
+        st.markdown("### Intrinsic Value & Fair Value Benchmarks")
+        iv1, iv2, iv3, iv4 = st.columns(4)
+        iv1.metric(
+            "ArthaPulse Fair Value",
+            f"₹{row['ArthaPulse_FV']:,.2f}",
+            f"{row['Upside_ArthaPulse_Pct']:+.1f}%" if pd.notna(row["Upside_ArthaPulse_Pct"]) else "N/A",
+        )
+        iv2.metric(
+            "Warren Buffett (10Y DCF)",
+            f"₹{row['Buffett_IV']:,.2f}",
+            f"{row['Upside_Buffett_Pct']:+.1f}%" if pd.notna(row["Upside_Buffett_Pct"]) else "N/A",
+        )
+        iv3.metric(
+            "Benjamin Graham IV",
+            f"₹{row['Graham_IV']:,.2f}",
+            f"{row['Upside_Graham_Pct']:+.1f}%" if pd.notna(row["Upside_Graham_Pct"]) else "N/A",
+        )
+        iv4.metric(
+            "Peter Lynch (PEG=1.0)",
+            f"₹{row['Lynch_IV']:,.2f}",
+            f"{row['Upside_Lynch_Pct']:+.1f}%" if pd.notna(row["Upside_Lynch_Pct"]) else "N/A",
+        )
+
+        # Row 4: Graphs (1-Year Price Chart + Quarterly Sales & PAT Chart)
+        st.markdown("### Visual Charts: 1-Year Price Action & Quarterly Performance")
+        chart_col1, chart_col2 = st.columns(2)
+
+        with chart_col1:
+            st.markdown("**1-Year Daily Price Trend (₹)**")
+            p_stock = prices_df[prices_df["Ticker"] == selected_ticker].copy() if (not prices_df.empty and "Ticker" in prices_df.columns) else pd.DataFrame()
+            if not p_stock.empty and {"Date", "Close"}.issubset(p_stock.columns):
+                p_stock = p_stock.sort_values("Date")
+                st.line_chart(p_stock.set_index("Date")["Close"], width="stretch")
+            else:
+                st.info("No daily price history found for this stock.")
+
+        with chart_col2:
+            st.markdown("**Quarterly Sales vs. PAT (₹ Cr)**")
+            q_stock = q_df[q_df["Ticker"] == selected_ticker].copy() if (not q_df.empty and "Ticker" in q_df.columns) else pd.DataFrame()
+            if not q_stock.empty and "Quarter" in q_stock.columns:
+                q_chart = q_stock.sort_values("Quarter").set_index("Quarter")
+                plot_cols = [c for c in ["Sales_Cr", "PAT_Cr"] if c in q_chart.columns]
+                if plot_cols:
+                    st.bar_chart(q_chart[plot_cols], width="stretch")
+            else:
+                st.info("No quarterly data found for this stock.")
+
+        # Row 5: Automated Valuation & Momentum Summary
+        high_52 = row["High_52W"] if row["High_52W"] > 0 else row["Price"]
+        low_52 = row["Low_52W"] if row["Low_52W"] > 0 else row["Price"]
+        pct_below_high = ((high_52 - row["Price"]) / high_52 * 100) if high_52 > 0 else 0.0
+
+        val_note = (
+            f"Trading at a discount ({row[upside_col]:+.1f}% upside) vs. {selected_basis_label} (₹{row[fv_col]:,.2f})."
+            if pd.notna(row[upside_col]) and row[upside_col] >= 0
+            else f"Trading at a premium ({row[upside_col]:+.1f}% vs. {selected_basis_label} of ₹{row[fv_col]:,.2f}); wait for earnings catch-up or a dip."
+            if pd.notna(row[upside_col])
+            else "Valuation multiple unavailable."
+        )
+
+        st.markdown("### Why Buy This Stock? (Automated Analysis & Personal Thesis)")
+        st.markdown(
+            f"- **Valuation vs. Sector & Fair Value:** {val_note} (`{row['Trailing_PE']:.2f}x` vs. Sector P/E `{row['Sectoral_PE']:.2f}x`)\n"
+            f"- **Earnings Momentum:** TTM Net Profit (PAT) is changing by `{row['TTM_PAT_Growth_Pct']:+.1f}%` vs. prior period; Expected 3-Yr CAGR is `{row['Expected_3Y_CAGR_Pct']:+.1f}%`.\n"
+            f"- **Price Action:** Currently `{pct_below_high:.1f}%` below 52W High of `₹{high_52:,.2f}` (52W Low: `₹{low_52:,.2f}`)."
+        )
+
+        # Row 6: Thesis, Disruption & Macro Risks
+        c_left, c_right = st.columns(2)
+        with c_left:
+            reason_txt = str(row.get("Reason_To_Buy") or "").strip()
+            disruption_txt = str(row.get("Disruption_And_Projects") or "").strip()
+            st.write("**Personal Reason to Buy:**", reason_txt if reason_txt and reason_txt != "nan" else "— Add in `Thesis` sheet —")
+            st.write("**Sector Disruption / Key Projects:**", disruption_txt if disruption_txt and disruption_txt != "nan" else "— Add in `Thesis` sheet —")
+
+        with c_right:
+            ir_risk = str(row.get("Interest_Rate_Risk") or "").strip()
+            fuel_risk = str(row.get("Fuel_Input_Risk") or "").strip()
+            pol_risk = str(row.get("Govt_Policy_Risk") or "").strip()
+            gen_risk = str(row.get("Key_Risk") or "").strip()
+            st.write("**Interest Rate Sensitivity:**", ir_risk if ir_risk and ir_risk != "nan" else "—")
+            st.write("**Petrol / Crude / Input Rate Sensitivity:**", fuel_risk if fuel_risk and fuel_risk != "nan" else "—")
+            st.write("**Govt Policy Risk:**", pol_risk if pol_risk and pol_risk != "nan" else "—")
+            st.write("**Other Key Risks:**", gen_risk if gen_risk and gen_risk != "nan" else "—")
+
+        # Row 7: Latest Single Quarter + Full Quarterly Table
+        st.markdown("### Quarterly Sales & PAT Breakdown")
+        q1, q2, q3 = st.columns(3)
+        q1.metric("Latest Quarter End", str(row["Latest_Q_Date"]) if row["Latest_Q_Date"] else "N/A")
+        q2.metric("Latest Single-Quarter Sales", f"₹{row['Latest_Q_Sales_Cr']:,.2f} Cr")
+        q3.metric("Latest Single-Quarter PAT", f"₹{row['Latest_Q_PAT_Cr']:,.2f} Cr")
+
+        if not q_stock.empty:
+            q_cols = [c for c in ["Quarter", "Sales_Cr", "PAT_Cr"] if c in q_stock.columns]
+            st.dataframe(
+                q_stock[q_cols].sort_values("Quarter", ascending=False),
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Sales_Cr": st.column_config.NumberColumn("Sales (₹ Cr)", format="₹%.2f"),
+                    "PAT_Cr": st.column_config.NumberColumn("PAT (₹ Cr)", format="₹%.2f"),
+                },
+            )
+
+        # Row 8: News & Policy Impact
+        if not news_df.empty and "Ticker" in news_df.columns:
+            n_stock = news_df[news_df["Ticker"] == selected_ticker].copy()
+            if not n_stock.empty:
+                st.markdown("### News & Policy Impact Log")
+                st.dataframe(n_stock, width="stretch", hide_index=True)
+
+# ==============================================================================
+# TAB 2: FULL SCREENER TABLE (OPTIONAL SECONDARY VIEW)
+# ==============================================================================
+with tab_screener:
+    st.subheader(f"Complete Filtered List ({len(filtered_df)} stocks)")
+    screener_cols = [
+        "Ticker", "Company", "Sector", "Final_Stock_Type", "Price", "MarketCap_Cr",
+        "Total_Debt_Cr", "Debt_To_Equity", "Promoter_Pledge_Pct",
+        "Trailing_PE", "Sectoral_PE", "ArthaPulse_FV", upside_col,
+        "Expected_3Y_CAGR_Pct", "Buffett_IV", "Graham_IV", "Lynch_IV",
+    ]
+    existing_cols = [c for c in screener_cols if c in filtered_df.columns]
+    disp = filtered_df[existing_cols].sort_values(
+        by=upside_col if enable_25_filter else "MarketCap_Cr",
+        ascending=False,
+        na_position="last",
     )
-else:
-    st.write("No recent market news fetched in the last 15 days for this stock.")
-
-st.subheader("Tracked Policy & Thesis Notes (From Google Sheet)")
-if not stock_news.empty:
-    st.dataframe(stock_news[["Date", "Sentiment", "Headline", "Impact_Note"]], hide_index=True, use_container_width=True)
-else:
-    st.write("No manual policy impacts logged for this stock yet.")
+    dynamic_height = min(9000, max(140, (len(disp) + 1) * 35 + 16))
+    st.dataframe(disp, width="stretch", height=dynamic_height, hide_index=True)
